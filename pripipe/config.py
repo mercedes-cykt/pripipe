@@ -112,7 +112,7 @@ class RunConfig:
         """auto: FASTQ available -> kallisto, BAM only -> stringtie."""
         if self.quant_backend != "auto":
             return self.quant_backend
-        return "kallisto" if _has_fastq(self.rna) else "stringtie"
+        return "kallisto" if _all_have_fastq(self.rna) else "stringtie"
 
     def stages_to_run(self) -> list[str]:
         selected = list(STAGES)
@@ -140,15 +140,15 @@ class RunConfig:
             shutil.rmtree(self.tmp_dir, ignore_errors=True)
 
 
-def _has_fastq(sheet: Optional[Path]) -> bool:
-    """A sample sheet counts as FASTQ-bearing if any r1 column is non-empty."""
+def _all_have_fastq(sheet: Optional[Path]) -> bool:
+    """Return whether all samples can use the same FASTQ backend."""
     if sheet is None or not sheet.exists():
         return False
     header, rows = _read_sheet(sheet)
     if "r1" not in header:
         return False
     idx = header.index("r1")
-    return any(len(r) > idx and r[idx] not in ("", "-", ".") for r in rows)
+    return bool(rows) and all(len(r) > idx and r[idx].strip() not in ("", "-", ".") for r in rows)
 
 
 def _read_sheet(sheet: Path) -> tuple[list[str], list[list[str]]]:

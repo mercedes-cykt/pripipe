@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import sys
 import time
-from pathlib import Path
 
 from ..config import RunConfig
 
@@ -81,14 +80,24 @@ _DISPATCH = {
 
 
 def run_stages(cfg: RunConfig, rep, stages: list[str]) -> int:
+    from .resume import StageCache, lock_output
+
     started = time.time()
-    for name in stages:
-        marker = cfg.stage_dir(name) / f"{name}.done"
-        if marker.exists():
-            sys.stderr.write(f"[pripipe] skip {name} (done)\n")
-            continue
-        sys.stderr.write(f"[pripipe] === {name} ===\n")
-        _DISPATCH[name](cfg, rep)
-        marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
+    with lock_output(cfg):
+        cache = StageCache(cfg)
+        # Detect older output trees before running any selected stage.
+        for name in _DISPATCH:
+            cache.read(name)
+        for name in stages:
+            signature = cache.signature(name)
+            if cache.can_reuse(name, signature):
+                sys.stderr.write(f"[pripipe] skip {name} (checkpoint verified)\n")
+                continue
+            sys.stderr.write(f"[pripipe] === {name} ===\n")
+            cache.reset(name)
+            if rep is not None:
+                rep.facts["verified_stages"] = sorted(cache.valid)
+            _DISPATCH[name](cfg, rep)
+            cache.commit(name, signature)
     sys.stderr.write(f"[pripipe] finished in {time.time() - started:.1f}s\n")
     return 0

@@ -50,12 +50,12 @@ rootAA      -           -           rootAA.bam  root
 | `assemble` | StringTie 逐样本 + merge（有 GTF 则 `-G`） |
 | `catalog` | **SQANTI3 必选**（源码 v5.5.4）→ 归一化 catalog + 并集去冗余 |
 | `anchor` | hairpin × 转录本双路挂靠 + 中间体 + 证据分级 |
-| `quant` | `auto`：有 FASTQ → kallisto；仅 BAM → `stringtie -e -B` |
+| `quant` | `auto`：所有样本都有 FASTQ 时使用 kallisto，其他情况使用 `stringtie -e -B` |
 | `report` | `pri_mirna.tsv` + 表达矩阵 + manifest |
 
-每阶段产出 `<stage>.done`，支持 `--from/--to` 与断点续跑。
+每阶段完成后写入 `<stage>.done`，记录输入、参数、上游阶段及输出文件。续跑时校验这些信息，失效产物移至 `.pripipe-stale/`。v1.0.3 的结果目录请另设 `--out`。
 
-## 3. 输出（schema 1.0）
+## 3. 输出（schema 1.3）
 
 ```
 out/
@@ -65,16 +65,20 @@ out/
 ├── catalog/filter_stats.json      # 同上，独立文件
 ├── catalog/dropped.tsv            # 被删转录本 + 原因
 ├── catalog/flags.tsv              # 保留但标记（超长单外显子 / >50 kb）
-├── catalog/collapsed.tsv          # 去重成员 → 代表
+├── catalog/collapsed.tsv          # 去重成员、代表、来源及合并判据
+├── catalog/merged_identical.tsv   # 跨来源完全相同的模型
 ├── pri/pri_mirna.tsv              # 主表：一行一个 pri-miRNA 位点
 ├── pri/pri_pairs.tsv              # 证据表：一行一个 hairpin×transcript 对
 ├── pri/pri_expression_tpm.tsv     # 位点 × 样本 TPM（+ group 均值）
-├── pri/pri_expression_counts.tsv  # 同上（仅 BAM 时为 NA）
+├── pri/pri_expression_counts.tsv  # 同上（StringTie 时为 NA）
+├── pri/pri_expression_intact_tpm.tsv     # 仅汇总完整保留发夹的模型
+├── pri/pri_expression_intact_counts.tsv  # 对应计数，StringTie 时为 NA
+├── rna/strandedness.tsv           # 每个样本请求、检测和实际使用的方向
 ├── qc/validation.json, flagstat_summary.tsv, rna/fastp_summary.tsv
 └── manifest.json                  # 输入 md5/参数/工具版本/阶段统计
 ```
 
-`pri_mirna.tsv`（31 列，检测到 group 时更多）：
+`pri_mirna.tsv` 字段（包含存在的组织或实验分组）：
 
 ```
 schema_version, locus_id, chrom, hp_start, hp_end, strand, hp_length,
@@ -82,10 +86,12 @@ n_transcripts, n_structures, n_spliced, n_intronic, n_partial, anchor_type, tran
 sources, evidence_level, flank_5p_max, flank_3p_max, genomic_env,
 locus_class, locus_partners, class_code,
 n_intermediates, n_fl, expr_backend, pri_sum_tpm, pri_sum_tpm_max,
-pri_sum_tpm_max_sample, n_samples_detected, tpm_<group>..., pri_sum_counts
+pri_sum_tpm_max_sample, n_samples_detected, tpm_<group>..., pri_sum_counts,
+n_intact, n_fully_intronic, n_junction_spanning, intact_sources, intact_sum_tpm, intact_tpm_<group>...
 ```
 
-- `anchor_type`：该位点的主导类型（spliced / intronic / partial），逐对明细看 `pri_pairs.tsv`
+- `anchor_type`：保留旧版主导类型。逐对明细使用 `hairpin_state`（intact / fully_intronic / junction_spanning / partial）、`hp_exonic_bp`、`representative_source` 和 `state_sources`。
+- 完整发夹丰度按保留整个发夹的模型求和。缺少完整模型或样本没有任何可用定量值时填 `NA`，定量估计为零时填 `0`。旧 `anchor_type=intronic` 仍合并完全内含子型与跨接头型。
 - `genomic_env`：相对参考注释同链判定（genic-exonic / genic-intronic / intergenic）
 - `locus_class`：`dedicated`（只产 miRNA）或 `shared`（发夹与同链基因 body 重叠 ≥1 bp，或支持转录本里还含另一个位点的完整发夹）
 - `locus_partners`：共享伙伴，`gene:<gene_id>` / `miRNA:<locus_id>`，`;` 分隔；dedicated 写 `-`。miRNA 共用是转录本级判据，因此只代表“可检出的共用”

@@ -289,6 +289,9 @@ def check_samples(cfg: RunConfig, rep: Report) -> list[Sample]:
         seen.add(sid)
 
         r1, r2, bam, group = get("r1"), get("r2"), get("bam"), get("group")
+        strand = get("strandedness")
+        if strand and strand.lower() not in ("auto", "rf", "fr", "unstranded"):
+            rep.err(f"sample {sid}: invalid strandedness {strand!r}")
         if not r1 and not bam:
             rep.err(f"sample {sid}: neither FASTQ (r1) nor BAM given")
             continue

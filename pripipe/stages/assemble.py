@@ -39,15 +39,13 @@ def collect_bams(cfg: RunConfig) -> list[tuple[str, Path]]:
     """Sample id -> BAM, preferring the rna stage output."""
     bam_dir = cfg.stage_dir("rna") / "bams"
     out: list[tuple[str, Path]] = []
-    if bam_dir.exists():
-        for bam in sorted(bam_dir.glob("*.bam")):
-            out.append((bam.stem, bam))
-    if out:
-        return out
     from .quant import load_samples
 
     for s in load_samples(cfg):
-        if s["bam"]:
+        bam = bam_dir / f'{s["sample_id"]}.bam'
+        if bam.is_file():
+            out.append((s["sample_id"], bam))
+        elif s["bam"]:
             out.append((s["sample_id"], Path(s["bam"])))
     return out
 
@@ -102,13 +100,20 @@ def stage_assemble(cfg: RunConfig, rep) -> None:
     if not bams:
         raise SystemExit("assemble: no BAM found - run the `rna` stage first")
 
+    from .quant import load_samples
+    from .rna import requested_strand, resolved_strands
+
+    strands = resolved_strands(cfg)
+    samples = {s["sample_id"]: s for s in load_samples(cfg)}
     guide = ["-G", str(cfg.gtf)] if cfg.gtf else []
     per_sample: list[Path] = []
     for sid, bam in bams:
         gtf = out_dir / f"{sid}.gtf"
         if not gtf.exists():
             _status(f"stringtie: {sid}")
-            _run(["stringtie", *guide, "-p", str(cfg.threads), "-o", str(gtf), str(bam)],
+            strand = strands.get(sid, requested_strand(cfg, samples[sid]))
+            direction = [f"--{strand}"] if strand in ("rf", "fr") else []
+            _run(["stringtie", *guide, *direction, "-p", str(cfg.threads), "-o", str(gtf), str(bam)],
                  logs / f"{sid}.log")
         per_sample.append(gtf)
 

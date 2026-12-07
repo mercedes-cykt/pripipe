@@ -14,7 +14,9 @@ catalog, so RNA-Seq-derived pri loci can be spotted for the circularity bias.
 
 from __future__ import annotations
 
+import csv
 import json
+import math
 import subprocess
 import sys
 from collections import defaultdict
@@ -22,6 +24,11 @@ from pathlib import Path
 
 from ..config import RunConfig, _read_sheet
 from ..utils import env_with_env_bin, missing_tool_message
+
+QUANT_MATRICES = (
+    "pri_expression_tpm.tsv", "pri_expression_counts.tsv",
+    "pri_expression_intact_tpm.tsv", "pri_expression_intact_counts.tsv",
+)
 
 SE_FRAG_LEN = 200
 SE_FRAG_SD = 20
@@ -64,7 +71,8 @@ def load_samples(cfg: RunConfig) -> list[dict]:
             return None if v in ("", "-", ".") else v
 
         out.append({"sample_id": get("sample_id"), "r1": get("r1"), "r2": get("r2"),
-                    "bam": get("bam"), "group": get("group")})
+                    "bam": get("bam"), "group": get("group"),
+                    "strandedness": (get("strandedness") or "").lower()})
     return out
 
 
@@ -72,7 +80,7 @@ def load_samples(cfg: RunConfig) -> list[dict]:
 # catalog fasta (kallisto needs it)
 # --------------------------------------------------------------------------
 def ensure_catalog_fasta(cfg: RunConfig, gtf: Path) -> Path:
-    fa = gtf.with_suffix(".fa")
+    fa = cfg.stage_dir("quant") / "transcripts.fa"
     if fa.exists() and fa.stat().st_size > 0:
         return fa
     _status(f"building transcript FASTA with gffread: {fa.name}")
@@ -96,6 +104,8 @@ def kallisto_sample(sample: dict, idx: Path, outdir: Path, log: Path, threads: i
         outdir.parent.mkdir(parents=True, exist_ok=True)   # kallisto only makes one level
         cmd = ["kallisto", "quant", "-i", str(idx), "-o", str(outdir),
                "-t", str(threads), "--plaintext"]
+        if sample.get("resolved_strand") in ("rf", "fr"):
+            cmd.append(f'--{sample["resolved_strand"]}-stranded')
         if sample["r2"]:
             cmd += [sample["r1"], sample["r2"]]
         else:
@@ -122,7 +132,9 @@ def stringtie_sample(sample: dict, gtf: Path, outdir: Path, log: Path, threads: 
     tdata = outdir / "t_data.ctab"
     if not tdata.exists():
         outdir.mkdir(parents=True, exist_ok=True)
-        _run(["stringtie", "-e", "-B", "-G", str(gtf), "-p", str(threads),
+        strand = sample.get("resolved_strand")
+        direction = [f"--{strand}"] if strand in ("rf", "fr") else []
+        _run(["stringtie", "-e", "-B", *direction, "-G", str(gtf), "-p", str(threads),
               "-o", str(outdir / "quant.gtf"), sample["bam"]], log)
     rows: list[tuple[str, float, float]] = []
     with tdata.open() as fh:
@@ -139,15 +151,14 @@ def stringtie_sample(sample: dict, gtf: Path, outdir: Path, log: Path, threads: 
 # --------------------------------------------------------------------------
 # aggregation
 # --------------------------------------------------------------------------
-def load_locus_map(pairs_tsv: Path) -> dict[str, set[str]]:
+def load_locus_map(pairs_tsv: Path, intact_only: bool = False) -> dict[str, set[str]]:
     """locus -> set(transcript ids) from the anchor table."""
     out: dict[str, set[str]] = defaultdict(set)
     with pairs_tsv.open(encoding="utf-8") as fh:
-        header = fh.readline().rstrip("\n").split("\t")
-        c_hp, c_tx = header.index("hairpin_id"), header.index("transcript_id")
-        for line in fh:
-            f = line.rstrip("\n").split("\t")
-            out[f[c_hp]].add(f[c_tx])
+        for pair in csv.DictReader(fh, delimiter="\t"):
+            members = out[pair["hairpin_id"]]
+            if not intact_only or pair["hairpin_state"] == "intact":
+                members.add(pair["transcript_id"])
     return dict(out)
 
 
@@ -159,9 +170,9 @@ def aggregate(locus_map: dict[str, set[str]],
     for locus, tids in locus_map.items():
         row: dict[str, float] = {"n_isoforms": len(tids)}
         for sample, vals in per_sample.items():
-            v = [vals[t][idx] for t in tids if t in vals]
-            row[sample] = sum(v) if v else 0.0
-            row[f"_max_{sample}"] = max(v) if v else 0.0
+            v = [vals[t][idx] for t in tids if t in vals and math.isfinite(vals[t][idx])]
+            row[sample] = sum(v) if v else float("nan")
+            row[f"_max_{sample}"] = max(v) if v else float("nan")
         rows[locus] = row
     return rows
 
@@ -185,21 +196,33 @@ def write_matrix(path: Path, rows: dict[str, dict[str, float]], samples: list[di
     with path.open("w", encoding="utf-8") as fh:
         fh.write("\t".join(cols) + "\n")
         for locus, row in sorted(rows.items()):
-            vals = [row.get(s, 0.0) for s in ids]
+            vals = [row.get(s, float("nan")) for s in ids]
             line = [locus] + [fmt(v) for v in vals]
             for g in groups:
                 gv = [row[s["sample_id"]] for s in samples
-                      if s["group"] == g and s["sample_id"] in row]
+                      if s["group"] == g and s["sample_id"] in row
+                      and row[s["sample_id"]] == row[s["sample_id"]]]
                 line.append(fmt(sum(gv) / len(gv)) if gv else "NA")
-            line.append(fmt(sum(vals) / len(vals)) if vals else "NA")
+            observed = [v for v in vals if v == v]
+            line.append(fmt(sum(observed) / len(observed)) if observed else "NA")
             if value == "sum":
-                line.append(fmt(max(row.get(f'_max_{s}', 0.0) for s in ids)))
+                maxima = [row[f"_max_{s}"] for s in ids if s in row and row[s] == row[s]]
+                line.append(fmt(max(maxima)) if maxima else "NA")
             fh.write("\t".join(line) + "\n")
 
 
 # --------------------------------------------------------------------------
 # stage entry
 # --------------------------------------------------------------------------
+def needs_rna_stage(cfg: RunConfig, samples: list[dict]) -> bool:
+    """Only generated BAMs and auto calls for FASTQ-only samples need RNA-stage output."""
+    from .rna import requested_strand
+
+    backend = cfg.resolve_quant_backend()
+    return any(not s["bam"] and (backend == "stringtie" or requested_strand(cfg, s) == "auto")
+               for s in samples)
+
+
 def stage_quant(cfg: RunConfig, rep) -> None:
     if cfg.mode == "iso":
         _status("no RNA-Seq input: expression matrix skipped")
@@ -212,12 +235,30 @@ def stage_quant(cfg: RunConfig, rep) -> None:
     if not samples:
         raise SystemExit("quant: no samples in --rna sheet")
 
+    from .rna import detect_strandness, requested_strand, resolved_strands
+
     backend = cfg.resolve_quant_backend()
-    if backend == "kallisto" and not any(s["r1"] for s in samples):
-        _status("no FASTQ in sample sheet, falling back to stringtie")
-        backend = "stringtie"
-    if backend == "stringtie" and not any(s["bam"] for s in samples):
-        raise SystemExit("quant: stringtie backend needs BAM, but no bam column in the sheet")
+    strands = resolved_strands(cfg) if needs_rna_stage(cfg, samples) else {}
+    for sample in samples:
+        sid = sample["sample_id"]
+        if backend == "kallisto" and not sample["r1"]:
+            raise SystemExit(f"quant: {sid}: kallisto needs FASTQ for every sample")
+        direction = requested_strand(cfg, sample)
+        if direction == "auto":
+            if sample["bam"]:
+                logs.mkdir(parents=True, exist_ok=True)
+                direction = detect_strandness([(sid, Path(sample["bam"]))], logs / f"{sid}_strand.txt")
+                _status(f"{sid}: provided BAM auto call={direction}")
+            elif sid in strands:
+                direction = strands[sid]
+            else:
+                raise SystemExit(f"quant: {sid}: missing auto strandedness result; rerun from rna")
+        sample["resolved_strand"] = "unstranded" if direction == "unknown" else direction
+        if backend == "stringtie" and not sample["bam"]:
+            generated = cfg.stage_dir("rna") / "bams" / f"{sid}.bam"
+            if not generated.is_file():
+                raise SystemExit(f"quant: {sid}: missing aligned BAM; rerun from rna")
+            sample["bam"] = str(generated)
 
     gtf = cfg.stage_dir("catalog") / "transcripts.gtf"
     if not gtf.exists():
@@ -236,9 +277,6 @@ def stage_quant(cfg: RunConfig, rep) -> None:
             per_sample[s["sample_id"]] = {t: (c, tpm, float("nan")) for t, (c, tpm) in vals.items()}
     else:
         for s in samples:
-            if not s["bam"]:
-                _status(f"{s['sample_id']}: no BAM, skipped")
-                continue
             _status(f"stringtie -e -B: {s['sample_id']}")
             per_sample[s["sample_id"]] = stringtie_sample(
                 s, gtf, samp_dir / "stringtie" / s["sample_id"],
@@ -252,6 +290,12 @@ def stage_quant(cfg: RunConfig, rep) -> None:
     rows_cnt = aggregate(locus_map, per_sample, idx=0)
     write_matrix(samp_dir / "pri_expression_counts.tsv", rows_cnt, samples, "counts",
                  na_counts=(backend != "kallisto"))
+    intact_map = load_locus_map(pairs_tsv, intact_only=True)
+    write_matrix(samp_dir / "pri_expression_intact_tpm.tsv",
+                 aggregate(intact_map, per_sample, idx=1), samples, "sum")
+    write_matrix(samp_dir / "pri_expression_intact_counts.tsv",
+                 aggregate(intact_map, per_sample, idx=0), samples, "counts",
+                 na_counts=(backend != "kallisto"))
     if backend != "kallisto":
         _status("stringtie backend: counts written as NA (no EM split); TPM only")
 
@@ -259,6 +303,9 @@ def stage_quant(cfg: RunConfig, rep) -> None:
         "backend": backend,
         "n_samples": len(per_sample),
         "n_loci": len(rows_tpm),
+        "n_intact_loci": sum(bool(ids) for ids in intact_map.values()),
+        "locus_summaries": ["all_anchor_pairs", "intact_models"],
+        "strandedness": {s["sample_id"]: s["resolved_strand"] for s in samples},
         "counts_available": backend == "kallisto",
         "note": ("counts unavailable: BAM-only quantification has no EM split; "
                  "supply FASTQ to get kallisto counts") if backend != "kallisto" else "",

@@ -7,6 +7,7 @@ plus a library strandedness call in ``strandness.txt``.
 
 from __future__ import annotations
 
+import csv
 import json
 import shutil
 import subprocess
@@ -39,11 +40,11 @@ def ensure_index(cfg: RunConfig, logs: Path) -> Path:
     """Return the hisat2 index prefix, building it only when unavoidable."""
     if cfg.hisat2_index:
         prefix = cfg.hisat2_index
-        if not Path(str(prefix) + ".1.ht2").exists():
+        if not any(Path(str(prefix) + ext).exists() for ext in (".1.ht2", ".1.ht2l")):
             raise SystemExit(f"rna: hisat2 index not found at {prefix}")
         return Path(prefix)
-    prefix = cfg.out / "index" / "hisat2" / "genome"
-    if Path(str(prefix) + ".1.ht2").exists():
+    prefix = cfg.stage_dir("rna") / "index" / "hisat2" / "genome"
+    if any(Path(str(prefix) + ext).exists() for ext in (".1.ht2", ".1.ht2l")):
         return prefix
     prefix.parent.mkdir(parents=True, exist_ok=True)
     _status(f"building hisat2 index (this can take 20-40 min): {prefix}")
@@ -84,10 +85,11 @@ def detect_strandness(bams: list[tuple[str, Path]], out: Path) -> str:
         try:
             with pysam.AlignmentFile(str(bam), "rb") as af:
                 for rec in af.fetch(until_eof=True):
-                    if rec.is_unmapped or rec.is_read2:
+                    if (rec.is_unmapped or rec.is_read2 or rec.is_secondary
+                            or rec.is_supplementary or rec.mapping_quality < 20):
                         continue
                     xs = rec.get_tag("XS") if rec.has_tag("XS") else None
-                    if xs is None:
+                    if xs not in ("+", "-"):
                         continue
                     total += 1
                     if (rec.is_reverse and xs == "-") or (not rec.is_reverse and xs == "+"):
@@ -104,95 +106,117 @@ def detect_strandness(bams: list[tuple[str, Path]], out: Path) -> str:
     return "unknown"
 
 
+AUTO_PILOT_READS = 150_000
+
+
+def requested_strand(cfg: RunConfig, sample: dict) -> str:
+    return sample.get("strandedness") or cfg.strandedness
+
+
+def resolved_strands(cfg: RunConfig) -> dict[str, str]:
+    path = cfg.stage_dir("rna") / "strandedness.tsv"
+    if not path.exists():
+        return {}
+    with path.open(encoding="utf-8") as fh:
+        return {r["sample_id"]: r["applied"]
+                for r in csv.DictReader(fh, delimiter="\t")}
+
+
+def align(cfg: RunConfig, fq1: Path, fq2: Path | None, index: Path, dst: Path,
+          strand: str, splices: Path, log: Path, *, max_reads: int | None = None) -> None:
+    hisat = ["hisat2", "-p", str(cfg.threads), "-x", str(index), "--dta",
+             "--novel-splicesite-outfile", str(splices)]
+    if strand in ("rf", "fr"):
+        hisat += ["--rna-strandness", strand.upper() if fq2 else strand[0].upper()]
+    if max_reads is not None:
+        hisat += ["--upto", str(max_reads)]
+    hisat += ["-1", str(fq1), "-2", str(fq2)] if fq2 else ["-U", str(fq1)]
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8") as fh:
+        fh.write("\n$ " + " ".join(hisat) + " | samtools sort\n")
+        fh.flush()
+        with subprocess.Popen(hisat, stdout=subprocess.PIPE, stderr=fh,
+                              env=env_with_env_bin()) as process:
+            try:
+                sort = subprocess.run(["samtools", "sort", "-@", str(cfg.threads), "-o", str(dst)],
+                                      stdin=process.stdout, stderr=fh, env=env_with_env_bin())
+            finally:
+                process.stdout.close()
+            if process.wait() or sort.returncode:
+                raise RuntimeError(f"alignment failed for {dst.stem} (see {log})")
+
+
 def stage_rna(cfg: RunConfig, rep) -> None:
+    from .quant import load_samples
+
     out_dir = cfg.stage_dir("rna")
     bam_dir = out_dir / "bams"
     logs = out_dir / "logs"
     bam_dir.mkdir(parents=True, exist_ok=True)
-
-    from .quant import load_samples
-
     samples = load_samples(cfg)
     if not samples:
         raise SystemExit("rna: empty --rna sample sheet")
-
-    # samples that already come with a BAM are linked, not aligned
-    aligned: list[tuple[str, Path]] = []
-    for s in samples:
-        if s["bam"]:
-            dst = bam_dir / f"{s['sample_id']}.bam"
-            if not dst.exists():
-                shutil.copy2(s["bam"], dst)
-                if Path(s["bam"] + ".bai").exists():
-                    shutil.copy2(s["bam"] + ".bai", Path(str(dst) + ".bai"))
-            aligned.append((s["sample_id"], dst))
-
-    to_align = [s for s in samples if s["r1"] and not s["bam"]]
-    if to_align:
-        index = ensure_index(cfg, logs)
-        for s in to_align:
-            sid = s["sample_id"]
-            dst = bam_dir / f"{sid}.bam"
-            if dst.exists():
-                aligned.append((sid, dst))
-                continue
+    index = ensure_index(cfg, logs) if any(not s["bam"] for s in samples) else None
+    records = []
+    fastp_rows = []
+    for sample in samples:
+        sid = sample["sample_id"]
+        dst = bam_dir / f"{sid}.bam"
+        requested = requested_strand(cfg, sample)
+        called = requested
+        input_bam = sample["bam"]
+        if input_bam:
+            shutil.copy2(input_bam, dst)
+            if requested == "auto":
+                called = detect_strandness([(sid, dst)], logs / f"{sid}_strand.txt")
+        else:
+            fq1 = Path(sample["r1"])
+            fq2 = Path(sample["r2"]) if sample["r2"] else None
             if cfg.fastp_clean:
-                _status(f"fastp + hisat2: {sid}")
-                fq1 = out_dir / "fastq" / f"{sid}_1.fq.gz"
-                fq2 = out_dir / "fastq" / f"{sid}_2.fq.gz"
-                fq1.parent.mkdir(parents=True, exist_ok=True)
-                fastp = ["fastp", "-i", s["r1"], "-o", str(fq1),
-                         "-w", str(min(8, cfg.threads)),
-                         "-j", str(out_dir / "fastq" / f"{sid}.json"),
-                         "-h", str(out_dir / "fastq" / f"{sid}.html")]
-                if s["r2"]:
-                    fastp += ["-I", s["r2"], "-O", str(fq2)]
-                _run(fastp, logs / f"{sid}_fastp.log")
-                fastp_json = out_dir / "fastq" / f"{sid}.json"
-            else:
-                _status(f"fastp skipped (--no-fastp-clean), aligning raw reads: {sid}")
-                fq1 = Path(s["r1"])
-                fq2 = Path(s["r2"]) if s["r2"] else None
-                fastp_json = None
+                clean1 = out_dir / "fastq" / f"{sid}_1.fq.gz"
+                clean2 = out_dir / "fastq" / f"{sid}_2.fq.gz"
+                clean1.parent.mkdir(parents=True, exist_ok=True)
+                summary = clean1.parent / f"{sid}.json"
+                cmd = ["fastp", "-i", str(fq1), "-o", str(clean1),
+                       "-w", str(min(8, cfg.threads)), "-j", str(summary),
+                       "-h", str(clean1.parent / f"{sid}.html")]
+                if fq2:
+                    cmd += ["-I", str(fq2), "-O", str(clean2)]
+                _run(cmd, logs / f"{sid}_fastp.log")
+                fq1, fq2 = clean1, clean2 if fq2 else None
+                qc = read_fastp_json(summary)
+                if qc:
+                    fastp_rows.append(qc)
 
-            hisat = ["hisat2", "-p", str(cfg.threads), "-x", str(index),
-                     "--dta", "--novel-splicesite-outfile", str(out_dir / f"{sid}.splicesites")]
-            hisat += ["-1", str(fq1)] + (["-2", str(fq2)] if s["r2"] else [])
+            splices = out_dir / f"{sid}.splicesites"
             log = logs / f"{sid}_hisat2.log"
-            log.parent.mkdir(parents=True, exist_ok=True)
-            with log.open("a", encoding="utf-8") as fh:
-                fh.write("\n$ " + " ".join(hisat) + " | samtools sort\n")
-                fh.flush()
-                h = subprocess.Popen(hisat, stdout=subprocess.PIPE, stderr=fh,
-                                     env=env_with_env_bin())
-                srt = subprocess.run(["samtools", "sort", "-@", str(cfg.threads),
-                                      "-o", str(dst)], stdin=h.stdout, env=env_with_env_bin())
-                h.wait()
-            if h.returncode or srt.returncode:
-                raise RuntimeError(f"alignment failed for {sid} (see {log})")
-            _run(["samtools", "index", str(dst)], logs / f"{sid}_index.log")
-            aligned.append((sid, dst))
+            if requested == "auto":
+                pilot = out_dir / f"{sid}.pilot.bam"
+                align(cfg, fq1, fq2, index, pilot, "unstranded", splices, log,
+                      max_reads=AUTO_PILOT_READS)
+                called = detect_strandness([(sid, pilot)], logs / f"{sid}_strand.txt")
+                pilot.unlink()
+                align(cfg, fq1, fq2, index, dst, called, splices, log)
+            else:
+                align(cfg, fq1, fq2, index, dst, called, splices, log)
+        applied = called if called != "unknown" else "unstranded"
+        _status(f"{sid}: requested={requested}, call={called}, applied={applied}")
+        _run(["samtools", "index", str(dst)], logs / f"{sid}_index.log")
+        records.append({"sample_id": sid, "requested": requested, "call": called,
+                        "applied": applied, "bam_source": "provided" if input_bam else "hisat2"})
 
-    if cfg.fastp_clean:
-        rows = [read_fastp_json(out_dir / "fastq" / f"{s['sample_id']}.json")
-                for s in to_align]
-        rows = [r for r in rows if r]
-        if rows:
-            summary = out_dir / "fastp_summary.tsv"
-            with summary.open("w", encoding="utf-8") as fh:
-                cols = list(rows[0])
-                fh.write("\t".join(cols) + "\n")
-                for row in rows:
-                    fh.write("\t".join(str(row[c]) for c in cols) + "\n")
-            rep.facts.setdefault("rna", {})["fastp"] = rows
+    def write_rows(path, rows):
+        with path.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.DictWriter(fh, list(rows[0]), delimiter="\t", lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
 
-    strand_file = out_dir / "strandness.txt"
-    call = cfg.strandedness
-    if call == "auto":
-        call = detect_strandness(aligned, strand_file)
-        _status(f"strandedness detected: {call}")
-    else:
-        strand_file.write_text(f"{call}\tna\tna\n", encoding="utf-8")
-
-    rep.facts["rna"] = {"samples": len(aligned), "strandedness": call}
-    _status(f"{len(aligned)} BAM ready in {bam_dir}")
+    write_rows(out_dir / "strandedness.tsv", records)
+    modes = sorted({r["applied"] for r in records})
+    (out_dir / "strandness.txt").write_text(
+        (modes[0] if len(modes) == 1 else "mixed") + "\tna\tna\n", encoding="utf-8")
+    if fastp_rows:
+        write_rows(out_dir / "fastp_summary.tsv", fastp_rows)
+    rep.facts["rna"] = {"samples": len(records),
+                        "strandedness": modes[0] if len(modes) == 1 else "mixed",
+                        "strandedness_by_sample": records}

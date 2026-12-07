@@ -26,6 +26,7 @@ from ..models import AnchorPair, Hairpin, Intermediate, Transcript
 
 TX_ID_RE = re.compile(r'transcript_id\s*[=]?\s*"?([^";]+)"?')
 SRC_RE = re.compile(r'pri_source\s+"([^"]+)"')
+REP_SRC_RE = re.compile(r'pri_representative_source\s+"([^"]+)"')
 CLUSTER_TOL = 3    # bp tolerance when clustering transcript endpoints
 MIN_CLUSTER = 2    # isoforms required before an intermediate is called
 
@@ -44,7 +45,7 @@ def parse_gtf(path: Path, source: str = "RNA-Seq") -> dict[str, Transcript]:
     so that a merged catalog keeps its per-transcript provenance.
     """
     exons: dict[str, list[tuple[int, int]]] = defaultdict(list)
-    meta: dict[str, tuple[str, str, str]] = {}
+    meta: dict[str, tuple[str, str, str, str]] = {}
     with path.open(encoding="utf-8-sig", errors="replace") as fh:
         for line in fh:
             if line.startswith("#") or not line.strip():
@@ -59,13 +60,17 @@ def parse_gtf(path: Path, source: str = "RNA-Seq") -> dict[str, Transcript]:
             start, end = int(f[3]) - 1, int(f[4])       # 1-based -> 0-based
             exons[tid].append((start, end))
             src = SRC_RE.search(f[8])
-            meta.setdefault(tid, (f[0], f[6], src.group(1) if src else source))
+            representative = REP_SRC_RE.search(f[8])
+            tx_source = src.group(1) if src else source
+            meta.setdefault(tid, (f[0], f[6], tx_source,
+                                  representative.group(1) if representative else tx_source))
 
     txs: dict[str, Transcript] = {}
     for tid, spans in exons.items():
-        chrom, strand, tx_source = meta[tid]
+        chrom, strand, tx_source, representative_source = meta[tid]
         txs[tid] = Transcript(tid=tid, chrom=chrom, strand=strand,
-                              exons=sorted(spans), source=tx_source)
+                              exons=sorted(set(spans)), source=tx_source,
+                              representative_source=representative_source)
     return txs
 
 
@@ -84,16 +89,21 @@ def load_hairpins_bed(path: Path) -> list[Hairpin]:
 def merge_catalogs(catalogs: list[tuple[str, dict[str, Transcript]]]) -> dict[str, Transcript]:
     """Union of catalogs; identical models are merged and keep every source."""
     merged: dict[tuple, Transcript] = {}
-    for source, txs in catalogs:
+    by_id = {}
+    for _, txs in catalogs:
         for tx in txs.values():
             key = tx.chain_key()
+            previous = by_id.setdefault(tx.tid, key)
+            if previous != key:
+                raise SystemExit(f"catalog: transcript ID {tx.tid!r} refers to different models; "
+                                 "use unique transcript IDs across input catalogs")
             hit = merged.get(key)
             if hit is None:
                 merged[key] = tx
                 continue
-            if source not in hit.source.split("+"):
-                hit.source = "+".join(sorted(set(hit.source.split("+")) | {source},
-                                             key=lambda s: (s != "Iso-Seq", s)))
+            hit.representative_source = hit.representative_source or hit.source
+            hit.source = "+".join(sorted(set(hit.source.split("+")) | set(tx.source.split("+")),
+                                         key=lambda s: (s != "Iso-Seq", s)))
             hit.aliases.append(tx.tid)
     out: dict[str, Transcript] = {}
     for tx in merged.values():
@@ -122,6 +132,30 @@ def _flanks(hp: Hairpin, tx: Transcript) -> tuple[int, int]:
     return tx.end - hp.end, hp.start - tx.start
 
 
+HAIRPIN_COUNTS = {
+    "intact": "n_intact",
+    "fully_intronic": "n_fully_intronic",
+    "junction_spanning": "n_junction_spanning",
+    "partial": "n_partial",
+}
+
+
+def classify_hairpin(hp: Hairpin, tx: Transcript) -> tuple[str, int]:
+    """Classify a positive overlap and count distinct bases retained in exons."""
+    exonic_bp = 0
+    covered_end = hp.start
+    for start, end in tx.exons:
+        start, end = max(start, covered_end), min(end, hp.end)
+        if start < end:
+            exonic_bp += end - start
+            covered_end = end
+    if not tx.contains(hp.start, hp.end):
+        return "partial", exonic_bp
+    if tx.exon_containing(hp.start, hp.end) is not None:
+        return "intact", exonic_bp
+    return ("junction_spanning" if exonic_bp else "fully_intronic"), exonic_bp
+
+
 def find_pairs(pins: list[Hairpin], txs: dict[str, Transcript],
                min_flank: int, allow_partial: bool) -> list[AnchorPair]:
     idx = build_index(txs)
@@ -131,9 +165,9 @@ def find_pairs(pins: list[Hairpin], txs: dict[str, Transcript],
         if key not in idx:
             continue
         starts, lst = idx[key]
-        hi = bisect.bisect_right(starts, hp.end)
+        hi = bisect.bisect_left(starts, hp.end)
         for tx in lst[:hi]:
-            if tx.end < hp.start:
+            if tx.end <= hp.start:
                 continue
             contained = tx.contains(hp.start, hp.end)
             exon_idx = tx.exon_containing(hp.start, hp.end) if contained else None
@@ -143,9 +177,11 @@ def find_pairs(pins: list[Hairpin], txs: dict[str, Transcript],
                 kind = "partial"
             else:
                 continue
+            state, exonic_bp = classify_hairpin(hp, tx)
             f5, f3 = _flanks(hp, tx)
             pairs.append(AnchorPair(hairpin=hp, tx=tx, anchor_type=kind,
-                                    flank_5p=f5, flank_3p=f3, exon_index=exon_idx))
+                                    flank_5p=f5, flank_3p=f3, exon_index=exon_idx,
+                                    hairpin_state=state, hp_exonic_bp=exonic_bp))
     if min_flank > 0:
         short = sum(1 for p in pairs if min(p.flank_5p, p.flank_3p) < min_flank)
         if short:
@@ -219,11 +255,15 @@ def locus_rows(pairs: list[AnchorPair], intermeds: list[Intermediate]) -> list[d
             "spliced": 0, "intronic": 0, "partial": 0,
             "sources": set(),
             "max_flank_5p": 0, "max_flank_3p": 0, "n_intermediates": 0,
+            **dict.fromkeys(HAIRPIN_COUNTS.values(), 0), "intact_sources": set(),
         })
         row["n_pairs"] += 1
         row["n_tx"].add(p.tx.tid)
         row[p.anchor_type] += 1
         row["sources"].update(p.tx.source.split("+"))
+        row[HAIRPIN_COUNTS[p.hairpin_state]] += 1
+        if p.hairpin_state == "intact":
+            row["intact_sources"].update(p.tx.source.split("+"))
         row["max_flank_5p"] = max(row["max_flank_5p"], p.flank_5p)
         row["max_flank_3p"] = max(row["max_flank_3p"], p.flank_3p)
         tx_to_hp[p.tx.tid].add(p.hairpin.name)
@@ -235,6 +275,7 @@ def locus_rows(pairs: list[AnchorPair], intermeds: list[Intermediate]) -> list[d
     for row in per_locus.values():
         row["n_tx"] = len(row["n_tx"])
         row["sources"] = "+".join(sorted(row["sources"]))
+        row["intact_sources"] = "+".join(sorted(row["intact_sources"])) or "NA"
         rows.append(row)
     rows.sort(key=lambda r: (r["chrom"], r["hp_start"]))
     return rows
@@ -254,6 +295,9 @@ def stats(pairs: list[AnchorPair], intermeds: list[Intermediate]) -> dict:
         "intronic": kinds["intronic"],
         "partial": kinds["partial"],
         "n_polycistronic_tx": sum(1 for v in poly.values() if len(v) >= 2),
+        "n_intact_loci": len({p.hairpin.name for p in pairs if p.hairpin_state == "intact"}),
+        "hairpin_states": {state: sum(p.hairpin_state == state for p in pairs)
+                           for state in HAIRPIN_COUNTS},
         "n_intermediates": len(intermeds),
         "intermediate_strict": sum(1 for i in intermeds if i.strict),
         "intermediate_loci": len({i.hairpin.name for i in intermeds}),
@@ -262,7 +306,8 @@ def stats(pairs: list[AnchorPair], intermeds: list[Intermediate]) -> dict:
 
 PAIR_COLS = ["hairpin_id", "chrom", "hp_start", "hp_end", "strand", "hp_length",
              "transcript_id", "transcript_source", "tx_start", "tx_end", "n_exons",
-             "anchor_type", "exon_index", "flank_5p", "flank_3p"]
+             "anchor_type", "exon_index", "flank_5p", "flank_3p",
+             "hairpin_state", "hp_exonic_bp", "representative_source", "state_sources"]
 
 
 def write_outputs(out: Path, pairs: list[AnchorPair], intermeds: list[Intermediate],
@@ -276,12 +321,14 @@ def write_outputs(out: Path, pairs: list[AnchorPair], intermeds: list[Intermedia
                 p.hairpin.strand, p.hairpin.length, p.tx.tid, p.tx.source,
                 p.tx.start, p.tx.end, p.tx.n_exons, p.anchor_type,
                 p.exon_index if p.exon_index is not None else "NA",
-                p.flank_5p, p.flank_3p]) + "\n")
+                p.flank_5p, p.flank_3p, p.hairpin_state, p.hp_exonic_bp,
+                p.tx.representative_source or p.tx.source, p.tx.source]) + "\n")
 
     with (out / "anchor_loci.tsv").open("w", encoding="utf-8") as fh:
         cols = ["hairpin_id", "chrom", "hp_start", "hp_end", "strand", "n_pairs",
                 "n_tx", "spliced", "intronic", "partial", "sources",
-                "max_flank_5p", "max_flank_3p", "n_intermediates"]
+                "max_flank_5p", "max_flank_3p", "n_intermediates",
+                "n_intact", "n_fully_intronic", "n_junction_spanning", "intact_sources"]
         fh.write("\t".join(cols) + "\n")
         for r in loci:
             fh.write("\t".join(str(r[c]) for c in cols) + "\n")
@@ -343,7 +390,7 @@ def stage_anchor(cfg: RunConfig, rep) -> None:
     sources = catalog_sources(cat_dir, cfg)
     txs = parse_gtf(gtf, source="+".join(sources))
     pairs, intermeds, loci, st = anchor_pri(
-        pins, txs, min_flank=0, allow_partial=cfg.allow_partial,
+        pins, txs, min_flank=cfg.min_flank, allow_partial=cfg.allow_partial,
         window=cfg.extend_hairpin or 50)
     write_outputs(cfg.stage_dir("anchor"), pairs, intermeds, loci, st)
     rep.facts["anchor"] = st

@@ -141,11 +141,21 @@ mix01       m1.fq.gz    m2.fq.gz    mix01.bam   mix
 - supplying both means the BAM is used for assembly and the FASTQ for quantification;
 - single-end runs put `-` in `r2`;
 - `group` is optional and enables per-group means.
+- `strandedness` is optional and overrides `--strandedness` for that row.
+  Values are `rf`, `fr`, `unstranded` and `auto`.
 
 Raw FASTQ is cleaned with `fastp` (adapter and quality trimming) before
 alignment; pass `--no-fastp-clean` to align the reads exactly as supplied.
 Per-sample read counts and duplication rates are written to
-`rna/fastp_summary.tsv`.
+`rna/fastp_summary.tsv`. The applied direction for every sample is recorded
+in `rna/strandedness.tsv` and used for alignment, assembly and quantification.
+Auto mode runs a HISAT2 pilot of up to 150,000 read pairs (or single-end
+reads), then performs one full alignment. When there is insufficient evidence,
+the table records `unknown` with `unstranded` applied. An existing BAM is used
+as supplied. Quantification can use sample-sheet BAMs directly with a reused
+catalog; auto direction can be inferred from those BAMs. The manifest records
+a string summary in `stages.rna.strandedness` and the individual calls in
+`stages.rna.strandedness_by_sample` when the RNA stage was used.
 
 ## Common options
 
@@ -154,12 +164,12 @@ Per-sample read counts and duplication rates are written to
 | `--iso-type` | `subreads` | Iso-Seq entry point (see above) |
 | `--collapse-strategy` | `cupcake` | Redundancy removal: `cupcake` or `isoseq3` |
 | `--iso-singletons` / `--no-iso-singletons` | on | Keep FLNC reads that cannot be clustered. Higher recall with singletons on; stricter consensus with them off. |
-| `--quant-backend` | `auto` | `auto` selects `kallisto` when FASTQ is present and `stringtie -e -B` otherwise |
+| `--quant-backend` | `auto` | `auto` selects `kallisto` when every sample has FASTQ and `stringtie -e -B` otherwise |
 | `--no-quant` | — | Annotation only, skip quantification |
-| `--extend-hairpin` | 0 | Grow each hairpin by N bp before anchoring (boundary tolerance) |
+| `--extend-hairpin` | 0 | Search for nearby candidate RNA ends within N bp (0 uses the default 50 bp window) |
 | `--min-flank` | 50 | Flag transcripts with less than N bp flanking the hairpin (flagged, never dropped) |
 | `--allow-partial` | off | Also report transcripts that cover the hairpin only partially |
-| `--dedup` | `structural` | Redundancy removal: collapse transcripts sharing an exon chain and a TSS/PAS within tolerance, `cdhit` for cd-hit-est, or `none` |
+| `--dedup` | `structural` | Redundancy removal: collapse transcripts with the same complete junction chain and hairpin retention, with TSS/PAS within tolerance, `cdhit` for cd-hit-est, or `none` |
 | `--dedup-tss-tolerance` / `--dedup-pas-tolerance` | 100 | Endpoint tolerance (bp) for structural dedup |
 | `--min-transcript-length` / `--max-transcript-length` | 200 / 100000 | Transcripts outside this span are dropped and logged |
 | `--max-mono-exon-span` | 10000 | Single-exon models longer than this are flagged, not dropped |
@@ -175,9 +185,14 @@ Per-sample read counts and duplication rates are written to
 The `catalog` stage also filters the assembly and removes redundancy. Defaults:
 drop transcripts shorter than 200 bp or longer than 100 kb, drop SQANTI3 `fusion`
 models, flag (but keep) single-exon models spanning more than 10 kb, then collapse
-transcripts that share an exon chain and whose TSS/PAS differ by at most 100 bp,
-keeping the longest. Every removal is written to `catalog/dropped.tsv` or
-`catalog/collapsed.tsv`, and the counts land in `catalog/filter_stats.json`.
+transcripts that share every splice junction and retain the same parts of the
+input hairpins. TSS/PAS may differ by at most 100 bp. The longest model represents
+the group. Single-exon models must also overlap. `catalog/collapsed.tsv` records
+which models were collapsed and their sources, and `catalog/merged_identical.tsv`
+records exact matches from the source catalogs. `catalog/dropped.tsv` holds filter
+exclusions and `catalog/filter_stats.json` holds counts. An imported SQANTI3
+directory contributes every classification table. The copied files are listed
+in `catalog/meta.json`.
 
 Stages, in order: `iso → rna → assemble → catalog → anchor → quant → report`.
 Stages that do not apply to the given inputs are skipped automatically.
@@ -193,8 +208,8 @@ results/
 ├── pri/
 │   ├── pri_mirna.tsv              one row per pri-miRNA locus
 │   ├── pri_pairs.tsv              one row per hairpin x transcript pair
-│   ├── pri_expression_tpm.tsv
-│   └── pri_expression_counts.tsv
+│   ├── pri_expression_tpm.tsv, pri_expression_counts.tsv
+│   └── pri_expression_intact_tpm.tsv, pri_expression_intact_counts.tsv
 ├── qc/          validation.json, flagstat_summary.tsv
 └── manifest.json
 ```
@@ -214,17 +229,36 @@ results/
 | `locus_partners` | partners of a shared locus, `gene:<id>` / `miRNA:<id>`, `;`-separated; `-` when dedicated |
 | `class_code` | SQANTI3 structural category |
 | `n_intermediates` | processing intermediates observed at the locus |
-| `pri_sum_tpm`, `pri_max_tpm`, `tpm_<group>` | locus-level expression (RNA-Seq runs only) |
+| `pri_sum_tpm`, `pri_sum_tpm_max`, `tpm_<group>` | Expression summed across all anchor candidates |
+| `n_intact`, `n_fully_intronic`, `n_junction_spanning` | Number of candidate models in each state |
+| `intact_sources` | Catalog sources supporting intact models |
+| `intact_sum_tpm`, `intact_tpm_<group>` | Expression summed across intact candidates |
+
+Pair-level tables add `hairpin_state` (`intact`, `fully_intronic`,
+`junction_spanning`, or `partial`), `hp_exonic_bp`, `representative_source`
+and `state_sources`. Intact means the full hairpin is present within a single
+exon of a model. In schema 1.3 the explicit `fully_intronic` state is distinct
+from the legacy `anchor_type=intronic` category, which includes junction-spanning
+models. Expression matrices use `NA` if no eligible model has a finite value
+for a sample. A quantified zero is recorded as `0`. Counts from the StringTie
+backend are `NA`.
 
 `intermediates.tsv` lists transcripts whose end stops at a hairpin boundary,
 i.e. 5' or 3' remnants of processing.
 
 ## Resuming and reusing runs
 
-Each stage writes `<stage>/<stage>.done`; rerunning skips completed stages.
+Each stage writes `<stage>/<stage>.done` with an input/dependency fingerprint
+and output metadata after success. Files are checked by path, size and mtime,
+with content hashes for files up to 1 MiB. Code fingerprints use the syntax of
+the stage and its shared helpers, so a comment edit leaves checkpoints valid.
+An unchanged run can skip verified stages. If inputs, parameters or outputs change, rerun from
+the earliest affected stage. Stale or interrupted stage files are moved to
+`<out>/.pripipe-stale/` before a rebuild. A v1.0.3 output directory requires
+a separate `--out` for v1.0.4.
 
 ```bash
-# recompute anchoring and reporting only
+# resume from catalog after changing the hairpin BED
 pripipe run ... --from catalog --to report
 
 # reuse an existing SQANTI3 run

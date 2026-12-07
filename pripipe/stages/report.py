@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import bisect
 import json
+import math
 import re
 import shutil
 import sys
@@ -28,7 +29,8 @@ from pathlib import Path
 from .. import __schema_version__, __version__
 from ..config import RunConfig
 from ..utils import env_with_env_bin
-from .anchor import TX_ID_RE, parse_gtf
+from .anchor import HAIRPIN_COUNTS, TX_ID_RE, parse_gtf
+from .quant import QUANT_MATRICES
 
 DETECTED_TPM = 1.0     # a sample counts as "detected" above this pri_sum TPM
 
@@ -253,10 +255,13 @@ def build_locus_rows(cfg: RunConfig, pairs: list[dict], intermed: list[dict],
                      env_idx: dict | None, classes: dict[str, str],
                      fl: dict[str, int], backend: str,
                      chains: dict[str, tuple],
-                     scope: dict[str, tuple[str, str]] | None = None
+                     scope: dict[str, tuple[str, str]] | None = None,
+                     intact_expr: dict[str, dict[str, float]] | None = None
                      ) -> list[dict]:
-    samples = sample_columns(expr_cols)
-    groups = sorted({s["group"] for s in _samples_of(cfg) if s["group"]}) if cfg.rna else []
+    sheet = _samples_of(cfg) if cfg.rna else []
+    samples = [s["sample_id"] for s in sheet] if sheet else sample_columns(expr_cols)
+    groups = sorted({s["group"] for s in sheet if s["group"]})
+    intact_expr = intact_expr or {}
 
     by_locus: dict[str, list[dict]] = defaultdict(list)
     for p in pairs:
@@ -317,19 +322,21 @@ def build_locus_rows(cfg: RunConfig, pairs: list[dict], intermed: list[dict],
 
         vals = expr.get(locus, {})
         if vals:
-            per_sample = [vals.get(s, 0.0) for s in samples]
+            measured = [(sid, vals[sid]) for sid in samples if sid in vals and math.isfinite(vals[sid])]
+            per_sample = [v for _, v in measured]
             row["expr_backend"] = backend
             row["pri_sum_tpm"] = round(sum(per_sample) / len(per_sample), 4) if per_sample else "NA"
             row["pri_sum_tpm_max"] = round(max(per_sample), 4) if per_sample else "NA"
-            row["pri_sum_tpm_max_sample"] = samples[per_sample.index(max(per_sample))] if per_sample else "NA"
-            row["n_samples_detected"] = sum(1 for v in per_sample if v >= DETECTED_TPM)
+            row["pri_sum_tpm_max_sample"] = max(measured, key=lambda item: item[1])[0] if measured else "NA"
+            row["n_samples_detected"] = sum(v >= DETECTED_TPM for v in per_sample) if per_sample else "NA"
             for g in groups:
-                gv = [vals.get(s["sample_id"], 0.0) for s in _samples_of(cfg) if s["group"] == g]
+                sample_ids = {s["sample_id"] for s in sheet if s["group"] == g}
+                gv = [v for sid, v in measured if sid in sample_ids]
                 row[f"tpm_{g}"] = round(sum(gv) / len(gv), 4) if gv else "NA"
             cvals = counts.get(locus, {})
             if cvals and backend == "kallisto":
-                cs = [cvals.get(s, 0.0) for s in samples]
-                row["pri_sum_counts"] = round(sum(cs) / len(cs), 2)
+                cs = [cvals[s] for s in samples if s in cvals and math.isfinite(cvals[s])]
+                row["pri_sum_counts"] = round(sum(cs) / len(cs), 2) if cs else "NA"
             else:
                 row["pri_sum_counts"] = "NA"
         else:
@@ -341,6 +348,17 @@ def build_locus_rows(cfg: RunConfig, pairs: list[dict], intermed: list[dict],
             for g in groups:
                 row[f"tpm_{g}"] = "NA"
             row["pri_sum_counts"] = "NA"
+
+        intact = [item for item in items if item["hairpin_state"] == "intact"]
+        for state in ("intact", "fully_intronic", "junction_spanning"):
+            row[HAIRPIN_COUNTS[state]] = sum(item["hairpin_state"] == state for item in items)
+        sources_intact = {s for item in intact for s in item["state_sources"].split("+")}
+        row["intact_sources"] = "+".join(sorted(sources_intact)) or "NA"
+        tpm = intact_expr.get(locus, {})
+        for name, col in [("intact_sum_tpm", "mean_all"),
+                          *((f"intact_tpm_{g}", f"mean_{g}") for g in groups)]:
+            value = tpm.get(col, float("nan"))
+            row[name] = value if math.isfinite(value) else "NA"
 
         rows.append(row)
     rows.sort(key=lambda r: (r["chrom"], r["hp_start"]))
@@ -360,14 +378,23 @@ def _samples_of(cfg: RunConfig) -> list[dict]:
 
 
 PAIR_COLS = ["locus_id", "transcript_id", "transcript_source", "tx_start", "tx_end",
-             "n_exons", "anchor_type", "exon_index", "flank_5p", "flank_3p"]
+             "n_exons", "anchor_type", "exon_index", "flank_5p", "flank_3p",
+             "hairpin_state", "hp_exonic_bp", "representative_source", "state_sources"]
+
+LOCUS_COLUMNS = [
+    "schema_version", "locus_id", "chrom", "hp_start", "hp_end", "strand", "hp_length",
+    "n_transcripts", "n_structures", "n_spliced", "n_intronic", "n_partial", "anchor_type",
+    "transcripts", "sources", "evidence_level", "flank_5p_max", "flank_3p_max",
+    "genomic_env", "locus_class", "locus_partners", "class_code", "n_intermediates", "n_fl",
+    "expr_backend", "pri_sum_tpm", "pri_sum_tpm_max", "pri_sum_tpm_max_sample", "n_samples_detected",
+]
 
 
 def write_table(path: Path, rows: list[dict], cols: list[str] | None = None) -> None:
-    if not rows:
+    cols = cols or (list(rows[0].keys()) if rows else [])
+    if not cols:
         path.write_text("", encoding="utf-8")
         return
-    cols = cols or list(rows[0].keys())
     with path.open("w", encoding="utf-8") as fh:
         fh.write("\t".join(cols) + "\n")
         for r in rows:
@@ -395,6 +422,7 @@ def build_manifest(cfg: RunConfig, rep, anchor_stats: dict, quant_stats: dict,
                        for p in cfg.iso if p.exists()],
         "validation": {"warnings": rep.warnings, "notes": rep.notes},
         "stages": {"anchor": anchor_stats, "quant": quant_stats},
+        "quant_summaries": {"pri_sum_tpm": "all_anchor_pairs", "intact_sum_tpm": "intact_models"},
         "n_loci_reported": n_loci,
         "outputs": [str(p) for p in outputs],
     }
@@ -411,21 +439,24 @@ def stage_report(cfg: RunConfig, rep) -> None:
 
     pairs = read_tsv(anchor_dir / "anchor_pairs.tsv")
     intermed = read_tsv(anchor_dir / "intermediates.tsv")
-    if not pairs:
-        _status("no anchor pairs found - nothing to report")
-        raise SystemExit(5)
-
-    expr_cols, expr = read_expression(quant_dir / "pri_expression_tpm.tsv")
-    _, counts = read_expression(quant_dir / "pri_expression_counts.tsv")
-    quant_stats = {}
-    qs = quant_dir / "quant_stats.json"
-    if qs.exists():
-        quant_stats = json.loads(qs.read_text(encoding="utf-8"))
-    if quant_dir.exists():
-        for name in ("pri_expression_tpm.tsv", "pri_expression_counts.tsv"):
-            src = quant_dir / name
-            if src.exists():
-                shutil.copy2(src, pri_dir / name)
+    expr_cols, expr, counts, intact_expr, quant_stats = [], {}, {}, {}, {}
+    if cfg.quant and cfg.rna:
+        required = [quant_dir / name for name in ("quant_stats.json", *QUANT_MATRICES)]
+        missing = [p.name for p in required if not p.is_file() or p.stat().st_size == 0]
+        if missing:
+            raise SystemExit(f"report: missing quantification outputs in {quant_dir}: "
+                             f"{', '.join(missing)}; rerun from quant or use --no-quant")
+        expr_cols, expr = read_expression(quant_dir / "pri_expression_tpm.tsv")
+        _, counts = read_expression(quant_dir / "pri_expression_counts.tsv")
+        _, intact_expr = read_expression(quant_dir / "pri_expression_intact_tpm.tsv")
+        try:
+            quant_stats = json.loads((quant_dir / "quant_stats.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"report: cannot read quant_stats.json; rerun from quant: {exc}") from None
+        if not isinstance(quant_stats, dict) or "backend" not in quant_stats:
+            raise SystemExit("report: invalid quant_stats.json; rerun from quant")
+        for name in QUANT_MATRICES:
+            shutil.copy2(quant_dir / name, pri_dir / name)
 
     env_idx = None
     if cfg.gtf and cfg.gtf.exists():
@@ -449,8 +480,12 @@ def stage_report(cfg: RunConfig, rep) -> None:
     scope = assign_scope(pairs, chains, gene_idx)
 
     rows = build_locus_rows(cfg, pairs, intermed, expr_cols, expr, counts,
-                            env_idx, classes, fl, backend, chains, scope)
-    write_table(pri_dir / "pri_mirna.tsv", rows)
+                            env_idx, classes, fl, backend, chains, scope, intact_expr)
+    groups = sorted({s["group"] for s in _samples_of(cfg) if s["group"]})
+    columns = [*LOCUS_COLUMNS, *(f"tpm_{g}" for g in groups), "pri_sum_counts",
+               "n_intact", "n_fully_intronic", "n_junction_spanning", "intact_sources", "intact_sum_tpm",
+               *(f"intact_tpm_{g}" for g in groups)]
+    write_table(pri_dir / "pri_mirna.tsv", rows, columns)
 
     pair_rows = [{"locus_id": p["hairpin_id"], **{k: p[k] for k in PAIR_COLS if k != "locus_id"}}
                  for p in pairs]
@@ -474,6 +509,18 @@ def stage_report(cfg: RunConfig, rep) -> None:
     outputs = sorted(pri_dir.glob("*")) + sorted(qc_dir.glob("*"))
 
     manifest = build_manifest(cfg, rep, anchor_stats, quant_stats, len(rows), outputs)
+    catalog_meta = cfg.stage_dir("catalog") / "meta.json"
+    if catalog_meta.is_file():
+        manifest["stages"]["catalog"] = json.loads(catalog_meta.read_text(encoding="utf-8"))
+    strand_table = cfg.stage_dir("rna") / "strandedness.tsv"
+    if "rna" in rep.facts.get("verified_stages", ()) and strand_table.is_file():
+        details = read_tsv(strand_table)
+        modes = sorted({s["applied"] for s in details})
+        manifest["stages"]["rna"] = {
+            "samples": len(details),
+            "strandedness": modes[0] if len(modes) == 1 else "mixed",
+            "strandedness_by_sample": details,
+        }
     (cfg.out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False),
                                            encoding="utf-8")
 

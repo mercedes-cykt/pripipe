@@ -27,18 +27,20 @@ Outputs (``<out>/catalog/``):
 
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import shutil
 import subprocess
 import sys
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 
 from ..config import RunConfig
-from ..models import Transcript
+from ..models import Hairpin, Transcript
 from ..utils import env_with_env_bin, missing_tool_message
-from .anchor import merge_catalogs, parse_gtf
+from .anchor import classify_hairpin, load_hairpins_bed, merge_catalogs, parse_gtf
 
 ATTR_TX = re.compile(r'transcript_id\s+"?([^";]+)"?')
 
@@ -103,15 +105,22 @@ def pick_sqanti3_gtf(directory: Path) -> Path | None:
     return None
 
 
-def copy_classification(src_dir: Path, dst_dir: Path) -> str | None:
-    hits = sorted(src_dir.glob("*classification.txt"))
-    if not hits:
-        return None
-    src = hits[0]
-    dst = dst_dir / src.name
-    if src.resolve() != dst.resolve():
-        shutil.copy2(src, dst)
-    return src.name
+def classification_files(directory: Path) -> list[Path]:
+    return sorted(path for path in directory.rglob("*classification.txt")
+                  if path.is_file() and not any(part.startswith(".")
+                                                for part in path.relative_to(directory).parts))
+
+
+def copy_classifications(src_dir: Path, dst_dir: Path) -> list[str]:
+    copied = []
+    for src in classification_files(src_dir):
+        relative = src.relative_to(src_dir)
+        dst = dst_dir / relative
+        if src.resolve() != dst.resolve():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+        copied.append(relative.as_posix())
+    return copied
 
 
 def read_abundance_fl(src_dir: Path, dst: Path) -> int:
@@ -181,7 +190,7 @@ def read_classification(path: Path) -> dict[str, str]:
 
 def collect_classes(cfg: RunConfig) -> dict[str, str]:
     classes: dict[str, str] = {}
-    for path in sorted(cfg.stage_dir("catalog").rglob("*classification.txt")):
+    for path in classification_files(cfg.stage_dir("catalog")):
         classes.update(read_classification(path))
     return classes
 
@@ -239,26 +248,36 @@ def apply_filters(txs: dict[str, Transcript], classes: dict[str, str],
 # --------------------------------------------------------------------------
 # redundancy removal
 # --------------------------------------------------------------------------
-def dedup_structural(txs: dict[str, Transcript], tss_tol: int,
-                     pas_tol: int) -> tuple[dict[str, Transcript], list[tuple]]:
+def dedup_structural(txs: dict[str, Transcript], tss_tol: int, pas_tol: int,
+                     pins: list[Hairpin] = ()) -> tuple[dict[str, Transcript], list[tuple]]:
     """Collapse transcripts sharing a junction chain and a close TSS/PAS.
 
     Keeps the longest model of each cluster and records what it absorbed.
     """
+    by_strand: dict[tuple, list[Hairpin]] = defaultdict(list)
+    for hp in sorted(pins, key=lambda p: p.start):
+        by_strand[hp.chrom, hp.strand].append(hp)
+    starts = {key: [p.start for p in group] for key, group in by_strand.items()}
+    max_length = max((p.length for p in pins), default=0)
+
     groups: dict[tuple, list[Transcript]] = defaultdict(list)
     for tx in txs.values():
-        inner = tuple(tx.exons[1:-1]) if tx.n_exons > 2 else ()
-        groups[(tx.chrom, tx.strand, tx.n_exons, inner)].append(tx)
+        key = tx.chrom, tx.strand
+        positions = starts.get(key, ())
+        lower = bisect.bisect_right(positions, tx.start - max_length)
+        upper = bisect.bisect_left(positions, tx.end)
+        states = tuple((p.name, classify_hairpin(p, tx))
+                       for p in by_strand.get(key, ())[lower:upper] if p.end > tx.start)
+        groups[(*key, tx.junction_chain(), states)].append(tx)
 
     kept: dict[str, Transcript] = {}
     collapsed: list[tuple[str, str]] = []
 
     def flush(cluster: list[Transcript]) -> None:
         rep = max(cluster, key=lambda t: t.end - t.start)
-        # a collapsed transcript still counts as evidence for its sources
         sources = {s for member in cluster for s in member.source.split("+")}
-        rep.source = "+".join(sorted(sources, key=lambda s: (s != "Iso-Seq", s)))
-        kept[rep.tid] = rep
+        kept[rep.tid] = replace(rep, representative_source=rep.representative_source or rep.source,
+                                source="+".join(sorted(sources, key=lambda s: (s != "Iso-Seq", s))))
         for member in cluster:
             if member.tid != rep.tid:
                 collapsed.append((member.tid, rep.tid))
@@ -270,13 +289,16 @@ def dedup_structural(txs: dict[str, Transcript], tss_tol: int,
             # clusters that fell out of the TSS window are finished: flush them
             still_open: list[list[Transcript]] = []
             for cluster in open_clusters:
-                if tx.start - cluster[0].start <= tss_tol:
+                left_tol = tss_tol if tx.strand == "+" else pas_tol
+                if tx.start - cluster[0].start <= left_tol:
                     still_open.append(cluster)
                 else:
                     flush(cluster)
             open_clusters = still_open
             for cluster in open_clusters:
-                if abs(tx.end - cluster[0].end) <= pas_tol:
+                right_tol = pas_tol if tx.strand == "+" else tss_tol
+                if all(abs(tx.end - member.end) <= right_tol and tx.start < member.end
+                       for member in cluster):
                     cluster.append(tx)
                     break
             else:
@@ -287,7 +309,7 @@ def dedup_structural(txs: dict[str, Transcript], tss_tol: int,
 
 
 def dedup_cdhit(cfg: RunConfig, txs: dict[str, Transcript], work: Path,
-                logs: Path) -> tuple[dict[str, Transcript], list[tuple]] | None:
+                logs: Path, pins: list[Hairpin]) -> tuple[dict[str, Transcript], list[tuple]] | None:
     """Optional CD-HIT-EST pass; returns None when cd-hit-est is unavailable."""
     if shutil.which("cd-hit-est", path=str(Path(sys.executable).parent)) is None \
             and shutil.which("cd-hit-est") is None:
@@ -320,9 +342,16 @@ def dedup_cdhit(cfg: RunConfig, txs: dict[str, Transcript], work: Path,
     if current:
         members[current[0]] = current
 
-    kept = {tid: txs[tid] for tid in members if tid in txs}
-    collapsed = [(member, rep) for rep, group in members.items()
-                 for member in group if member != rep and member in txs and rep in txs]
+    kept, collapsed = {}, []
+    seen = set()
+    for group in members.values():
+        subgroup = {tid: txs[tid] for tid in group if tid in txs}
+        seen.update(subgroup)
+        reps, removed = dedup_structural(subgroup, cfg.dedup_tss_tolerance,
+                                        cfg.dedup_pas_tolerance, pins)
+        kept.update(reps)
+        collapsed.extend(removed)
+    kept.update((tid, tx) for tid, tx in txs.items() if tid not in seen)
     return kept, collapsed
 
 
@@ -333,6 +362,7 @@ def stage_catalog(cfg: RunConfig, rep) -> None:
     cat_dir = cfg.stage_dir("catalog")
     cat_dir.mkdir(parents=True, exist_ok=True)
     logs = cat_dir / "logs"
+    exact_members = []
 
     if cfg.existing_catalog:
         src_dir = cfg.existing_catalog
@@ -342,12 +372,13 @@ def stage_catalog(cfg: RunConfig, rep) -> None:
         _status(f"reusing existing SQANTI3 output: {gtf.name}")
         if cfg.catalog_sources:
             sources = [{"iso": "Iso-Seq", "rna": "RNA-Seq"}[s]
-                       for s in cfg.catalog_sources.split(",")]
+                       for s in (["iso", "rna"] if cfg.catalog_sources == "both"
+                                 else cfg.catalog_sources.split(","))]
         else:
             sources = {"iso": ["Iso-Seq"], "rna": ["RNA-Seq"],
                        "both": ["Iso-Seq", "RNA-Seq"]}[cfg.mode]
         normalize_gtf(gtf, cat_dir / "transcripts.raw.gtf")
-        cls = copy_classification(src_dir, cat_dir)
+        classification = copy_classifications(src_dir, cat_dir)
         n_fl = (read_abundance_fl(src_dir, cat_dir / "fl_counts.tsv")
                 or read_abundance_fl(src_dir.parent, cat_dir / "fl_counts.tsv"))
     else:
@@ -379,9 +410,21 @@ def stage_catalog(cfg: RunConfig, rep) -> None:
         if len(parts) == 1:
             shutil.copy2(parts[0][1], cat_dir / "transcripts.raw.gtf")
         else:
-            merged = merge_catalogs([(src, parse_gtf(p, source=src)) for src, p in parts])
+            source_catalogs = [(src, parse_gtf(p, source=src)) for src, p in parts]
+            merged = merge_catalogs(source_catalogs)
+            representatives = {tx.chain_key(): tx for tx in merged.values()}
+            for source, models in source_catalogs:
+                for model in models.values():
+                    rep_model = representatives[model.chain_key()]
+                    if model is not rep_model:
+                        exact_members.append((model.tid, rep_model.tid, model.source,
+                                              rep_model.representative_source or rep_model.source))
             _write_gtf(merged, cat_dir / "transcripts.raw.gtf")
-        cls = copy_classification(cat_dir, cat_dir)
+        classification = [p.relative_to(cat_dir).as_posix() for p in classification_files(cat_dir)]
+
+    _write_rows(cat_dir / "merged_identical.tsv",
+                ["transcript_id", "representative", "member_source", "representative_source"],
+                exact_members)
 
     # ---- filter + deduplicate -------------------------------------------
     raw = parse_gtf(cat_dir / "transcripts.raw.gtf", source="+".join(sources))
@@ -389,13 +432,15 @@ def stage_catalog(cfg: RunConfig, rep) -> None:
     kept, dropped, flagged, fstats = apply_filters(raw, classes, cfg)
 
     collapsed: list[tuple[str, str]] = []
+    pins = load_hairpins_bed(cfg.mirna_bed)
     if cfg.dedup == "structural":
-        kept, collapsed = dedup_structural(kept, cfg.dedup_tss_tolerance, cfg.dedup_pas_tolerance)
+        kept, collapsed = dedup_structural(kept, cfg.dedup_tss_tolerance,
+                                           cfg.dedup_pas_tolerance, pins)
     elif cfg.dedup == "cdhit":
-        result = dedup_cdhit(cfg, kept, cat_dir / "dedup_work", logs)
+        result = dedup_cdhit(cfg, kept, cat_dir / "dedup_work", logs, pins)
         if result is None:
             kept, collapsed = dedup_structural(kept, cfg.dedup_tss_tolerance,
-                                               cfg.dedup_pas_tolerance)
+                                               cfg.dedup_pas_tolerance, pins)
         else:
             kept, collapsed = result
 
@@ -407,10 +452,16 @@ def stage_catalog(cfg: RunConfig, rep) -> None:
     _write_gtf(kept, cat_dir / "transcripts.gtf")
     _write_rows(cat_dir / "dropped.tsv", ["transcript_id", "reason", "length"], dropped)
     _write_rows(cat_dir / "flags.tsv", ["transcript_id", "flag", "length"], flagged)
-    _write_rows(cat_dir / "collapsed.tsv", ["transcript_id", "representative"], collapsed)
+    _write_rows(cat_dir / "collapsed.tsv",
+                ["transcript_id", "representative", "member_source", "representative_source", "rule"],
+                [(member, rep, raw[member].source,
+                  kept[rep].representative_source or kept[rep].source,
+                  "junction_chain_and_hairpin_state")
+                 for member, rep in collapsed])
 
     dstats = {
         "mode": cfg.dedup,
+        "structure_rule": "ordered_junction_chain_and_hairpin_state",
         "tss_tolerance": cfg.dedup_tss_tolerance,
         "pas_tolerance": cfg.dedup_pas_tolerance,
         "n_before": fstats["n_out"],
@@ -427,7 +478,8 @@ def stage_catalog(cfg: RunConfig, rep) -> None:
         "n_transcripts": len(txs),
         "sqanti3": {"dir": str(cfg.sqanti3_dir), "version": _sqanti3_version(cfg)},
         "inputs": {"existing_catalog": str(cfg.existing_catalog) if cfg.existing_catalog else None},
-        "classification": cls,
+        "classification": classification[0] if classification else None,
+        "classification_files": classification,
         "fl_counts": int(n_fl),
         "filter": fstats,
         "dedup": dstats,
@@ -462,15 +514,17 @@ def _sqanti3_version(cfg: RunConfig) -> str:
 def _write_gtf(txs: dict[str, Transcript], dst: Path) -> None:
     with dst.open("w", encoding="utf-8") as fh:
         for tx in txs.values():
+            provenance = (f' pri_source "{tx.source}";'
+                          f' pri_representative_source "{tx.representative_source or tx.source}";')
             # no gene feature: gffread would emit a second FASTA record under the
             # same name (gene_id == transcript_id), which breaks kallisto indexing
             for i, (s, e) in enumerate(tx.exons, 1):
                 fh.write(f'{tx.chrom}\tpripipe\texon\t{s + 1}\t{e}\t.\t{tx.strand}\t.\t'
                          f'gene_id "{tx.tid}"; transcript_id "{tx.tid}"; exon_number "{i}";'
-                         f' pri_source "{tx.source}";\n')
+                         f'{provenance}\n')
             fh.write(f'{tx.chrom}\tpripipe\ttranscript\t{tx.start + 1}\t{tx.end}\t.\t'
                      f'{tx.strand}\t.\tgene_id "{tx.tid}"; transcript_id "{tx.tid}";'
-                     f' pri_source "{tx.source}";\n')
+                     f'{provenance}\n')
 
 
 def _write_rows(path: Path, header: list[str], rows: list[tuple]) -> None:
