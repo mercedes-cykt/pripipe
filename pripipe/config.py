@@ -37,7 +37,7 @@ class RunConfig:
     iso_primers: Optional[Path] = None
     iso_barcode_set: Optional[Path] = None
     iso_min_rq: float = 0.9
-    iso_collapse_c: float = 0.99
+    iso_collapse_c: float = 0.95
     iso_collapse_i: float = 0.95
     collapse_strategy: Literal["cupcake", "isoseq3"] = "cupcake"
     iso_singletons: bool = True        # keep unclustered FLNC (high recall)

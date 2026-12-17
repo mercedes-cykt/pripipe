@@ -104,6 +104,14 @@ def _common(p: argparse.ArgumentParser) -> None:
                      help="barcode set XML for multiplexed libraries (refine)")
     iso.add_argument("--iso-min-rq", type=float, default=0.9, metavar="F",
                      help="ccs --min-rq, i.e. minimum predicted accuracy (default: %(default)s)")
+    iso.add_argument("--iso-collapse-c", type=float, default=0.95, metavar="F",
+                     help="Cupcake collapse minimum alignment coverage (-c); lower is "
+                          "more permissive: more collapsed models, but also more false "
+                          "or partial models (default: %(default)s)")
+    iso.add_argument("--iso-collapse-i", type=float, default=0.95, metavar="F",
+                     help="Cupcake collapse minimum identity (-i); lower is more "
+                          "permissive: more collapsed models, but also more false or "
+                          "partial models (default: %(default)s)")
     iso.add_argument("--collapse-strategy", choices=["cupcake", "isoseq3"], default="cupcake",
                      help="redundancy removal: cupcake (-c/-i, the 2026-09 analysis) or "
                           "isoseq3 collapse. default: %(default)s")
@@ -174,6 +182,8 @@ def _config(args: argparse.Namespace) -> RunConfig:
         iso_primers=args.iso_primers,
         iso_barcode_set=args.iso_barcode_set,
         iso_min_rq=args.iso_min_rq,
+        iso_collapse_c=args.iso_collapse_c,
+        iso_collapse_i=args.iso_collapse_i,
         rna=args.rna,
         strandedness=args.strandedness,
         fastp_clean=args.fastp_clean,

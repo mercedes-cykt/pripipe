@@ -20,8 +20,8 @@ authors:
     email: "mrcdes@163.com"
     # TODO: replace with family-names / given-names / orcid once confirmed
 
-version: "1.0.4"
-date-released: "2026-12-07"
+version: "1.0.5"
+date-released: "2026-12-17"
 
 license: "GPL-3.0-only"
 repository-code: "https://github.com/mercedes-cykt/pripipe"

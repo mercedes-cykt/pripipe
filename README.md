@@ -126,6 +126,14 @@ All paths continue with `minimap2 -ax splice:hq`, redundancy removal and
 `gffread -T`. Multiple `--iso` files are concatenated, so multi-cell libraries
 can be passed directly.
 
+For the `cupcake` collapse strategy, `--iso-collapse-c` (minimum alignment
+coverage, `-c`) and `--iso-collapse-i` (minimum identity, `-i`) both default to
+`0.95` in v1.0.5. **Lower values are more permissive: they produce more
+collapsed models (higher recall), but also more false or partial models
+(lower precision).** `--iso-collapse-c` was lowered from `0.99` to `0.95`
+relative to v1.0.4. The `isoseq3` collapse strategy does not use these two
+thresholds.
+
 ### RNA-Seq
 
 `--rna` takes a TSV sample sheet with a header:
@@ -163,6 +171,8 @@ a string summary in `stages.rna.strandedness` and the individual calls in
 |---|---|---|
 | `--iso-type` | `subreads` | Iso-Seq entry point (see above) |
 | `--collapse-strategy` | `cupcake` | Redundancy removal: `cupcake` or `isoseq3` |
+| `--iso-collapse-c` | `0.95` | Cupcake collapse minimum alignment coverage (`-c`). Lower is more permissive: more models, but also more false/partial models |
+| `--iso-collapse-i` | `0.95` | Cupcake collapse minimum identity (`-i`). Lower is more permissive: more models, but also more false/partial models |
 | `--iso-singletons` / `--no-iso-singletons` | on | Keep FLNC reads that cannot be clustered. Higher recall with singletons on; stricter consensus with them off. |
 | `--quant-backend` | `auto` | `auto` selects `kallisto` when every sample has FASTQ and `stringtie -e -B` otherwise |
 | `--no-quant` | — | Annotation only, skip quantification |
@@ -256,6 +266,9 @@ An unchanged run can skip verified stages. If inputs, parameters or outputs chan
 the earliest affected stage. Stale or interrupted stage files are moved to
 `<out>/.pripipe-stale/` before a rebuild. A v1.0.3 output directory requires
 a separate `--out` for v1.0.4.
+v1.0.5 changes the default `--iso-collapse-c` from 0.99 to 0.95; the stage
+fingerprint records parameters, so pass the old value explicitly or use a
+new `--out` when reproducing a v1.0.4 run.
 
 ```bash
 # resume from catalog after changing the hairpin BED
